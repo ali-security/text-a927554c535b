@@ -1,0 +1,135 @@
+name: seal-build
+
+# Upstream golang.org/x/text has no GitHub Actions CI (it is tested on Go's
+# LUCI builders). This workflow follows the repo README: build, then
+# `go test ./...`, and packs the module zip exactly as proxy.golang.org serves it.
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated top-level test names to run instead of the full suite"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  build-test:
+    name: build-test (${{ matrix.os }})
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Pack module zip
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Copy the module tree, dropping .github (it only holds this
+          # workflow; upstream ships no .github directory) so it never enters
+          # the module zip.
+          mkdir -p "$RUNNER_TEMP/modsrc" "$RUNNER_TEMP/mkzip" "$RUNNER_TEMP/out"
+          cp -a . "$RUNNER_TEMP/modsrc/"
+          rm -rf "$RUNNER_TEMP/modsrc/.github"
+          cd "$RUNNER_TEMP/mkzip"
+          cat > main.go <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          go mod init example.com/mkzip
+          go get golang.org/x/mod@v0.24.0
+          go run . golang.org/x/text v0.23.0 "$RUNNER_TEMP/modsrc" "$RUNNER_TEMP/out/v0.23.0.zip"
+          unzip -l "$RUNNER_TEMP/out/v0.23.0.zip" | tail -1
+
+      - name: Build
+        shell: bash
+        run: go build ./...
+
+      - name: Test
+        shell: bash
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -o pipefail
+          LOG="$RUNNER_TEMP/test.log"
+          : > "$LOG"
+          # Packages whose data-driven tests (Unicode/CLDR conformance, table
+          # checks) only run with -long, which fetches the data from
+          # unicode.org. The flag exists only in those test binaries, so they
+          # run as their own `go test` invocation; every other package runs
+          # without it. Each test runs exactly once.
+          LONG_PKGS=$(go list $(grep -rlE --include='*_test.go' 'SkipIfNotLong|flag.Bool\("long"' . | xargs -n1 dirname | sort -u))
+          OTHER_PKGS=$(go list ./... | grep -vxF "$LONG_PKGS")
+          RUN_ARGS=()
+          if [ -n "$TEST_FILTER" ]; then
+            RUN_ARGS=(-run "^($(echo "$TEST_FILTER" | tr ' ' '|'))$")
+          fi
+          rc_other=0
+          if ! go test -v "${RUN_ARGS[@]}" $OTHER_PKGS 2>&1 | tee -a "$LOG"; then rc_other=1; fi
+          rc_long=0
+          if ! go test -v -timeout 30m "${RUN_ARGS[@]}" $LONG_PKGS -args -long 2>&1 | tee -a "$LOG"; then rc_long=1; fi
+          if [ "$rc_other" -ne 0 ] || [ "$rc_long" -ne 0 ]; then
+            echo "go test failed (other packages rc=$rc_other, -long packages rc=$rc_long)"
+            exit 1
+          fi
+          if [ -n "$TEST_FILTER" ]; then
+            for t in $TEST_FILTER; do
+              grep -qE "^=== RUN[[:space:]]+${t}(/|$)" "$LOG" || { echo "selected test $t did not run"; exit 1; }
+            done
+          fi
+          echo "===== SKIPPED TESTS (name: reason) ====="
+          awk '
+            /^=== (RUN|CONT|NAME|PAUSE)/ { last = ""; next }
+            /^[[:space:]]+[^[:space:]]+\.go:[0-9]+: / { last = $0; sub(/^[[:space:]]+/, "", last); next }
+            /^[[:space:]]*--- SKIP/ {
+              name = $3; r = last
+              if (name ~ /^TestSelect\//) r = "expected-error case: chkError (feature/plural/message_test.go) calls t.SkipNow() once the expected error is returned, i.e. the case passed"
+              else if (r ~ /binary size could not be determined/) r = r " [upstream GOPATH-era helper testtext.CodeSize runs go build in a temp dir with no go.mod, which module mode rejects; language/display link-size check, not a patched path]"
+              else if (name == "TestStringMallocs") r = r " [upstream TODO skip: allocation count for UsernameCaseMapped.String is not yet 0; all precis behaviour tests run]"
+              else if (r == "") r = "no message"
+              print name ": " r
+            }' "$LOG"
+          echo "TEST SUMMARY: $(grep -cE '^[[:space:]]*--- PASS' "$LOG") passed (incl. subtests), $(grep -cE '^--- PASS' "$LOG") top-level passed, $(grep -cE '^[[:space:]]*--- FAIL' "$LOG") failed, $(grep -cE '^[[:space:]]*--- SKIP' "$LOG") skipped"
+
+      - name: Upload module zip
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-module-zip
+          path: ${{ runner.temp }}/out/v0.23.0.zip
+          if-no-files-found: error
